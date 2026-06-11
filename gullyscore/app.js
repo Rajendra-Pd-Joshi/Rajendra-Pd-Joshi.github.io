@@ -2,8 +2,8 @@
 /* ============================================================
    GullyScore — pocket cricket scorer
    Event-sourced engine: every innings is a log of events,
-   all state (score, batters, bowlers, strike) is derived by
-   replaying the log. Undo = drop the last ball and replay.
+   all state (score, batters, bowlers, strike, partnerships)
+   is derived by replaying the log. Undo = drop the last ball.
    ============================================================ */
 
 // ---------- tiny helpers ----------
@@ -14,12 +14,15 @@ const jsq = s => esc(String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
 const oversStr = b => `${Math.floor(b / 6)}.${b % 6}`;
 const sr = (r, b) => b ? (r / b * 100).toFixed(0) : '–';
 const econ = (r, b) => b ? (r / (b / 6)).toFixed(1) : '–';
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
-const LS = { live: 'gullyscore.live', matches: 'gullyscore.matches' };
+const LS = { live: 'gullyscore.live', matches: 'gullyscore.matches', teams: 'gullyscore.teams', theme: 'gullyscore.theme' };
 
 // ---------- app state ----------
 let live = JSON.parse(localStorage.getItem(LS.live) || 'null');
 let matches = JSON.parse(localStorage.getItem(LS.matches) || '[]');
+let teams = JSON.parse(localStorage.getItem(LS.teams) || '[]');
+let theme = localStorage.getItem(LS.theme) || 'dark';
 let view = 'home';
 let viewMatchId = null;     // which archived match the scorecard screen shows
 let pendingExtra = null;    // 'wd' | 'nb' | 'b' | 'lb' | null
@@ -27,6 +30,13 @@ let pendingExtra = null;    // 'wd' | 'nb' | 'b' | 'lb' | null
 const saveLive = () => live ? localStorage.setItem(LS.live, JSON.stringify(live))
                             : localStorage.removeItem(LS.live);
 const saveMatches = () => localStorage.setItem(LS.matches, JSON.stringify(matches));
+const saveTeams = () => localStorage.setItem(LS.teams, JSON.stringify(teams));
+
+function applyTheme() {
+  document.body.classList.toggle('light', theme === 'light');
+  localStorage.setItem(LS.theme, theme);
+}
+window.toggleTheme = function () { theme = theme === 'dark' ? 'light' : 'dark'; applyTheme(); renderApp(); };
 
 // ---------- toast ----------
 let toastT;
@@ -63,6 +73,7 @@ const HOW_TEXT = {
 
 function replay(match, i) {
   const inn = match.innings[i];
+  const wdVal = match.wdVal || 1, nbVal = match.nbVal || 1;
   const s = {
     runs: 0, wkts: 0, balls: 0,
     extras: { wd: 0, nb: 0, b: 0, lb: 0 },
@@ -70,6 +81,8 @@ function replay(match, i) {
     bowlers: {}, bowlOrder: [],
     striker: null, nonStriker: null, bowler: null,
     trail: [], fow: [], overRuns: 0, needBowler: false,
+    partnerships: [], curPart: null,
+    overHist: [], curOverRuns: 0, curOverWkts: 0, curOverActive: false,
     ballsBowled: 0 // count of 'ball' events (for undo guard)
   };
   const bat = n => s.batters[n] || (s.order.push(n),
@@ -81,6 +94,7 @@ function replay(match, i) {
     if (e.kind === 'openers') {
       bat(e.striker); bat(e.nonStriker);
       s.striker = e.striker; s.nonStriker = e.nonStriker;
+      s.curPart = { names: [e.striker, e.nonStriker], runs: 0, balls: 0 };
 
     } else if (e.kind === 'newBowler') {
       bowl(e.name); s.bowler = e.name;
@@ -90,6 +104,7 @@ function replay(match, i) {
       bat(e.name);
       if (s.striker === null) s.striker = e.name;
       else s.nonStriker = e.name;
+      s.curPart = { names: [s.striker, s.nonStriker], runs: 0, balls: 0 };
 
     } else if (e.kind === 'ball') {
       s.ballsBowled++;
@@ -97,13 +112,15 @@ function replay(match, i) {
       const r = e.runs;
       let teamAdd = 0, bowlerAdd = 0, batterAdd = 0, legal = true, faced = true;
       switch (e.extra) {
-        case 'wd': teamAdd = 1 + r; bowlerAdd = 1 + r; s.extras.wd += 1 + r; legal = false; faced = false; break;
-        case 'nb': teamAdd = 1 + r; bowlerAdd = 1 + r; batterAdd = r; s.extras.nb += 1; legal = false; break;
+        case 'wd': teamAdd = wdVal + r; bowlerAdd = wdVal + r; s.extras.wd += wdVal + r; legal = false; faced = false; break;
+        case 'nb': teamAdd = nbVal + r; bowlerAdd = nbVal + r; batterAdd = r; s.extras.nb += nbVal; legal = false; break;
         case 'b':  teamAdd = r; s.extras.b += r; break;
         case 'lb': teamAdd = r; s.extras.lb += r; break;
         default:   teamAdd = r; bowlerAdd = r; batterAdd = r;
       }
       s.runs += teamAdd; bw.runs += bowlerAdd; s.overRuns += bowlerAdd;
+      s.curOverRuns += teamAdd; s.curOverActive = true;
+      if (s.curPart) { s.curPart.runs += teamAdd; if (legal) s.curPart.balls++; }
       if (faced) st.balls++;
       if (batterAdd) {
         st.runs += batterAdd;
@@ -133,7 +150,12 @@ function replay(match, i) {
         out.how = HOW_TEXT[e.wicket.type](s.bowler);
         if (BOWLER_WKTS.includes(e.wicket.type)) bw.wkts++;
         s.wkts++;
+        s.curOverWkts++;
         s.fow.push({ score: s.runs, wkt: s.wkts, name: e.wicket.who, over: oversStr(s.balls) });
+        if (s.curPart) {
+          s.partnerships.push({ ...s.curPart, wkt: s.wkts, score: s.runs });
+          s.curPart = null;
+        }
         if (s.striker === e.wicket.who) s.striker = null;
         else if (s.nonStriker === e.wicket.who) s.nonStriker = null;
       }
@@ -143,6 +165,8 @@ function replay(match, i) {
         if (s.overRuns === 0) bw.maidens++;
         [s.striker, s.nonStriker] = [s.nonStriker, s.striker];
         s.needBowler = true;
+        s.overHist.push({ runs: s.curOverRuns, wkts: s.curOverWkts });
+        s.curOverRuns = 0; s.curOverWkts = 0; s.curOverActive = false;
       }
     }
   }
@@ -198,6 +222,79 @@ function computeResult(m) {
     if (s.bowlers[motm]?.balls) line.push(`${s.bowlers[motm].wkts}/${s.bowlers[motm].runs}`);
   });
   return { text, winnerIdx, motm, motmLine: line.join(' & ') };
+}
+
+// per-over series for charts, including the in-progress over
+function innSeries(m, i) {
+  const s = replay(m, i);
+  const overs = s.overHist.slice();
+  if (s.curOverActive) overs.push({ runs: s.curOverRuns, wkts: s.curOverWkts });
+  return overs;
+}
+
+/* ============================================================
+   CHARTS (inline SVG)
+   ============================================================ */
+function manhattanSVG(overs, color) {
+  if (!overs.length) return '';
+  const W = 340, H = 150, padL = 26, padB = 20, padT = 14;
+  const plotW = W - padL - 8, plotH = H - padT - padB;
+  const max = Math.max(10, ...overs.map(o => o.runs));
+  const bw = Math.min(34, plotW / overs.length);
+  const step = plotW / overs.length;
+  let bars = '', dots = '', labels = '';
+  overs.forEach((o, i) => {
+    const h = o.runs / max * plotH;
+    const x = padL + i * step + (step - bw) / 2;
+    const y = padT + plotH - h;
+    bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(h, 1).toFixed(1)}" rx="3" fill="${color}" opacity=".85"/>`;
+    bars += `<text x="${(x + bw / 2).toFixed(1)}" y="${(y - 4).toFixed(1)}" font-size="9" fill="var(--muted)" text-anchor="middle">${o.runs}</text>`;
+    for (let w = 0; w < o.wkts; w++)
+      dots += `<circle cx="${(x + bw / 2).toFixed(1)}" cy="${(padT + plotH - h - 14 - w * 10).toFixed(1)}" r="3.5" fill="var(--red)"/>`;
+    const every = overs.length > 12 ? 5 : 1;
+    if ((i + 1) % every === 0 || i === 0)
+      labels += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 5}" font-size="9" fill="var(--muted)" text-anchor="middle">${i + 1}</text>`;
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">
+    <line x1="${padL}" y1="${padT + plotH}" x2="${W - 8}" y2="${padT + plotH}" stroke="var(--line)"/>
+    <text x="4" y="${padT + 8}" font-size="9" fill="var(--muted)">${max}</text>
+    ${bars}${dots}${labels}</svg>`;
+}
+
+function wormSVG(m) {
+  const series = m.innings.map((inn, i) => ({
+    name: m.teams[inn.batIdx].name,
+    color: i === 0 ? 'var(--amber)' : 'var(--green)',
+    overs: innSeries(m, i)
+  })).filter(x => x.overs.length);
+  if (!series.length) return '';
+  const W = 340, H = 160, padL = 28, padB = 20, padT = 12;
+  const plotW = W - padL - 10, plotH = H - padT - padB;
+  const maxOv = Math.max(...series.map(x => x.overs.length));
+  let maxR = 10;
+  series.forEach(x => { let c = 0; x.overs.forEach(o => { c += o.runs; }); maxR = Math.max(maxR, c); });
+  let body = '', legend = '';
+  series.forEach((x, si) => {
+    let c = 0;
+    const pts = [`${padL},${padT + plotH}`];
+    let wktMarks = '';
+    x.overs.forEach((o, i) => {
+      c += o.runs;
+      const px = padL + (i + 1) / maxOv * plotW;
+      const py = padT + plotH - c / maxR * plotH;
+      pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+      for (let w = 0; w < o.wkts; w++)
+        wktMarks += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="var(--red)"/>`;
+    });
+    body += `<polyline points="${pts.join(' ')}" fill="none" stroke="${x.color}" stroke-width="2.5" stroke-linejoin="round"/>${wktMarks}`;
+    legend += `<circle cx="${padL + 6 + si * 130}" cy="${H - 6}" r="4" fill="${x.color}"/>
+      <text x="${padL + 15 + si * 130}" y="${H - 2}" font-size="10" fill="var(--muted)">${esc(x.name).slice(0, 16)}</text>`;
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">
+    <line x1="${padL}" y1="${padT + plotH}" x2="${W - 10}" y2="${padT + plotH}" stroke="var(--line)"/>
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="var(--line)"/>
+    <text x="4" y="${padT + 8}" font-size="9" fill="var(--muted)">${maxR}</text>
+    ${body}${legend}</svg>`;
 }
 
 /* ============================================================
@@ -393,11 +490,12 @@ window.archiveMatch = function (showCard) {
   else go('home');
 };
 
-// ----- menu (declare / abandon / scorecard) -----
+// ----- menu (declare / abandon / scorecard / rename) -----
 window.scoreMenu = function () {
   modal(`
     <h2>Match options</h2>
     <button class="btn ghost mt" onclick="closeModal();viewMatchId=null;go('card')">📋 View full scorecard</button>
+    <button class="btn ghost mt" onclick="renameModal()">✏️ Rename players</button>
     <button class="btn ghost mt" onclick="declareInnings()">🏳️ End innings (declare)</button>
     <button class="btn danger mt" onclick="confirmAbandon()">🗑️ Abandon match</button>
     <button class="btn ghost small mt" onclick="closeModal()">Cancel</button>
@@ -418,6 +516,95 @@ window.confirmAbandon = function () {
   `);
 };
 
+// ----- rename players mid-match (KDM-style) -----
+window.renameModal = function () {
+  const rows = live.teams.map((t, ti) =>
+    `<label class="fl">${esc(t.name)}</label>` +
+    t.players.map((p, pi) =>
+      `<input class="rn-input" data-t="${ti}" data-p="${pi}" value="${esc(p)}" style="margin-bottom:8px">`
+    ).join('')
+  ).join('');
+  modal(`
+    <h2>Rename players</h2>
+    <div class="sub">Fix typos or swap in real names — stats and the scorebook update everywhere.</div>
+    ${rows}
+    <button class="btn mt" onclick="applyRenames()">Save names</button>
+    <button class="btn ghost small mt" onclick="closeModal()">Cancel</button>
+  `);
+};
+window.applyRenames = function () {
+  const inputs = [...document.querySelectorAll('.rn-input')];
+  for (const inp of inputs) {
+    const ti = +inp.dataset.t, pi = +inp.dataset.p;
+    const oldN = live.teams[ti].players[pi];
+    const newN = inp.value.trim();
+    if (!newN || newN === oldN) continue;
+    if (live.teams.some(t => t.players.includes(newN))) { toast(`"${newN}" already exists`); return; }
+    live.teams[ti].players[pi] = newN;
+    for (const inn of live.innings) for (const e of inn.events) {
+      if (e.kind === 'openers') {
+        if (e.striker === oldN) e.striker = newN;
+        if (e.nonStriker === oldN) e.nonStriker = newN;
+      } else if ((e.kind === 'newBatter' || e.kind === 'newBowler') && e.name === oldN) e.name = newN;
+      else if (e.kind === 'ball' && e.wicket && e.wicket.who === oldN) e.wicket.who = newN;
+    }
+  }
+  saveLive();
+  closeModal();
+  toast('Names updated ✏️');
+  go('score');
+};
+
+/* ============================================================
+   SAVED TEAMS
+   ============================================================ */
+function upsertTeam(name, players) {
+  const ex = teams.find(t => t.name.toLowerCase() === name.toLowerCase());
+  if (ex) ex.players = players;
+  else teams.push({ id: uid(), name, players });
+  saveTeams();
+}
+
+window.loadTeam = function (idx, id) {
+  const t = teams.find(x => x.id === id);
+  if (!t) return;
+  $(`#t${idx}name`).value = t.name;
+  $(`#t${idx}players`).value = t.players.join('\n');
+  $(`#t${idx}count`).value = t.players.length;
+};
+
+window.editTeamModal = function (id) {
+  const t = teams.find(x => x.id === id);
+  modal(`
+    <h2>${t ? 'Edit team' : 'New team'}</h2>
+    <label class="fl">Team name</label>
+    <input id="tm-name" value="${t ? esc(t.name) : ''}" placeholder="e.g. Gully Gladiators">
+    <label class="fl">Players (one per line)</label>
+    <textarea id="tm-players" style="min-height:140px">${t ? esc(t.players.join('\n')) : ''}</textarea>
+    <button class="btn mt" onclick="saveTeam('${t ? t.id : ''}')">Save team</button>
+    ${t ? `<button class="btn danger small mt" onclick="deleteTeam('${t.id}')">Delete team</button>` : ''}
+    <button class="btn ghost small mt" onclick="closeModal()">Cancel</button>
+  `);
+};
+window.saveTeam = function (id) {
+  const name = $('#tm-name').value.trim();
+  const players = [...new Set($('#tm-players').value.split('\n').map(x => x.trim()).filter(Boolean))];
+  if (!name) { toast('Give the team a name'); return; }
+  if (players.length < 2) { toast('Add at least 2 players'); return; }
+  const t = teams.find(x => x.id === id);
+  if (t) { t.name = name; t.players = players; }
+  else teams.push({ id: uid(), name, players });
+  saveTeams();
+  closeModal();
+  go('teams');
+};
+window.deleteTeam = function (id) {
+  teams = teams.filter(t => t.id !== id);
+  saveTeams();
+  closeModal();
+  go('teams');
+};
+
 /* ============================================================
    MATCH SETUP
    ============================================================ */
@@ -426,6 +613,8 @@ window.startMatchFromForm = function () {
   const nameB = $('#t1name').value.trim() || 'Team B';
   const overs = parseInt($('#overs-custom').value, 10);
   if (!overs || overs < 1 || overs > 50) { toast('Pick overs between 1 and 50'); return; }
+  const wdVal = Math.max(0, parseInt($('#wd-val').value, 10) || 1);
+  const nbVal = Math.max(0, parseInt($('#nb-val').value, 10) || 1);
   const players = idx => {
     const raw = $(`#t${idx}players`).value.split('\n').map(x => x.trim()).filter(Boolean);
     const n = Math.max(2, Math.min(11, parseInt($(`#t${idx}count`).value, 10) || 6));
@@ -436,12 +625,14 @@ window.startMatchFromForm = function () {
   };
   const pa = players(0), pb = players(1);
   if (pa.length < 2 || pb.length < 2) { toast('Each team needs at least 2 players'); return; }
+  upsertTeam(nameA, pa);
+  upsertTeam(nameB, pb);
   const winnerIdx = +document.querySelector('#toss-winner .chip.on').dataset.v;
   const decision = document.querySelector('#toss-decision .chip.on').dataset.v;
   live = {
-    id: Date.now().toString(36),
+    id: uid(),
     startedAt: Date.now(),
-    overs,
+    overs, wdVal, nbVal,
     teams: [{ name: nameA, players: pa }, { name: nameB, players: pb }],
     toss: { winnerIdx, decision },
     target: null, innings: [], done: false
@@ -518,11 +709,56 @@ function careerStats() {
 }
 
 /* ============================================================
+   BACKUP / RESTORE (export-import JSON)
+   ============================================================ */
+window.exportBackup = function () {
+  const blob = new Blob([JSON.stringify({ app: 'gullyscore', exportedAt: Date.now(), matches, teams }, null, 1)],
+    { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `gullyscore-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('Backup downloaded 💾');
+};
+
+window.importBackup = function (input) {
+  const f = input.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(reader.result);
+      if (data.app !== 'gullyscore' || !Array.isArray(data.matches)) throw 0;
+      window._pendingImport = data;
+      modal(`
+        <h2>Restore backup?</h2>
+        <div class="sub">Found ${data.matches.length} match(es) and ${(data.teams || []).length} team(s).
+        This replaces your current history and teams on this device.</div>
+        <button class="btn" onclick="confirmImport()">Restore</button>
+        <button class="btn ghost small mt" onclick="closeModal()">Cancel</button>
+      `);
+    } catch { toast('Not a valid GullyScore backup file'); }
+  };
+  reader.readAsText(f);
+  input.value = '';
+};
+window.confirmImport = function () {
+  const data = window._pendingImport;
+  matches = data.matches;
+  teams = data.teams || [];
+  saveMatches(); saveTeams();
+  closeModal();
+  toast('Backup restored ✅');
+  go('stats');
+};
+
+/* ============================================================
    DEMO MATCH SIMULATOR (so History & Stats feel alive)
    ============================================================ */
 window.simulateDemo = function () {
   const m = {
-    id: Date.now().toString(36) + '-demo',
+    id: uid() + '-demo',
     startedAt: Date.now(), overs: 5,
     teams: [
       { name: 'Gully Gladiators', players: ['Arjun', 'Kabir', 'Dev', 'Ishaan', 'Rohan', 'Veer'] },
@@ -564,7 +800,7 @@ window.simulateDemo = function () {
       }
       inn.events.push(ev);
     }
-    if (batIdx === 0 || m.innings.length === 1) m.target = replay(m, 0).runs + 1;
+    if (batIdx === 0) m.target = replay(m, 0).runs + 1;
   }
   const r = computeResult(m);
   m.done = true; m.result = r.text; m.motm = r.motm; m.endedAt = Date.now();
@@ -605,9 +841,9 @@ window.go = go;
 function renderApp() {
   document.querySelectorAll('#tabbar button').forEach(b =>
     b.classList.toggle('active', b.dataset.view === view ||
-      (view === 'setup' && b.dataset.view === 'home') ||
+      ((view === 'setup' || view === 'teams') && b.dataset.view === 'home') ||
       (view === 'card' && b.dataset.view === 'history')));
-  const r = { home: renderHome, setup: renderSetup, score: renderScore, history: renderHistory, stats: renderStats, card: renderCardScreen };
+  const r = { home: renderHome, setup: renderSetup, score: renderScore, history: renderHistory, stats: renderStats, card: renderCardScreen, teams: renderTeams };
   $('#screen').innerHTML = (r[view] || renderHome)();
   if (view === 'score' && live && live.innings.length) scoreFlowModals();
 }
@@ -637,6 +873,10 @@ function renderHome() {
     </div>
     ${resume}
     <button class="btn" onclick="go('setup')">＋ New Match</button>
+    <div class="row mt">
+      <button class="btn ghost small" onclick="go('teams')">👥 My Teams</button>
+      <button class="btn ghost small" onclick="toggleTheme()">${theme === 'dark' ? '☀️ Light mode' : '🌙 Dark mode'}</button>
+    </div>
     ${recent ? `<div class="card mt"><h3>Recent results</h3>${recent}</div>` : `
       <div class="card mt center">
         <h3>No matches yet</h3>
@@ -646,11 +886,32 @@ function renderHome() {
   `;
 }
 
+// --- teams ---
+function renderTeams() {
+  return `
+    <button class="backlink" onclick="go('home')">← Back</button>
+    <h1 style="font-size:24px;font-weight:900;margin-bottom:12px">My Teams</h1>
+    <button class="btn" onclick="editTeamModal('')">＋ New Team</button>
+    ${teams.length ? teams.map(t => `
+      <div class="card mt" onclick="editTeamModal('${t.id}')">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-weight:800;font-size:16px">${esc(t.name)}</span>
+          <span class="muted" style="font-size:12px">${t.players.length} players ✏️</span>
+        </div>
+        <div class="muted" style="font-size:12.5px;margin-top:5px">${t.players.map(esc).join(' · ')}</div>
+      </div>`).join('')
+    : `<div class="empty"><div class="big">👥</div>No saved teams yet.<br>Teams are also saved automatically<br>whenever you start a match.</div>`}
+  `;
+}
+
 // --- setup ---
 function renderSetup() {
+  const teamOpts = `<option value="">— Load saved team —</option>` +
+    teams.map(t => `<option value="${t.id}">${esc(t.name)} (${t.players.length})</option>`).join('');
   const teamBlock = (i, def) => `
     <div class="card">
       <h3>Team ${i === 0 ? 'A' : 'B'}</h3>
+      ${teams.length ? `<select onchange="loadTeam(${i},this.value)" style="margin-bottom:10px">${teamOpts}</select>` : ''}
       <input id="t${i}name" placeholder="Team name" value="${def}">
       <label class="fl">Players per side</label>
       <input id="t${i}count" type="number" min="2" max="11" value="6" inputmode="numeric">
@@ -683,6 +944,15 @@ function renderSetup() {
         <button class="chip" data-v="bowl" onclick="setChip('toss-decision',this)">Bowl ⚾</button>
       </div>
     </div>
+    <div class="card">
+      <h3>Match rules</h3>
+      <div class="row">
+        <div><label class="fl">Runs per wide</label>
+        <input id="wd-val" type="number" min="0" max="5" value="1" inputmode="numeric"></div>
+        <div><label class="fl">Runs per no-ball</label>
+        <input id="nb-val" type="number" min="0" max="5" value="1" inputmode="numeric"></div>
+      </div>
+    </div>
     <button class="btn" onclick="startMatchFromForm()">Toss done — pick openers →</button>
   `;
 }
@@ -707,11 +977,12 @@ function renderScore() {
     const b = s.batters[name];
     return `<tr>
       <td class="nm ${strike ? 'onstrike' : ''}">${strike ? '▸ ' : ''}${esc(name)}</td>
-      <td class="num"><b>${b.runs}</b> (${b.balls})</td>
-      <td class="num">SR ${sr(b.runs, b.balls)}</td>
+      <td><b>${b.runs}</b></td><td>${b.balls}</td><td>${b.fours}</td><td>${b.sixes}</td><td>${sr(b.runs, b.balls)}</td>
     </tr>`;
   };
   const bw = s.bowlers[s.bowler];
+  const part = s.curPart && (s.curPart.runs || s.curPart.balls)
+    ? `<div class="pship">🤝 Partnership: <b>${s.curPart.runs}</b> (${s.curPart.balls})</div>` : '';
   const extraBtn = (x, lbl) => `<button class="${pendingExtra === x ? 'on' : ''}" onclick="toggleExtra('${x}')">${lbl}</button>`;
   return `
     <div class="scorehead">
@@ -726,12 +997,16 @@ function renderScore() {
     </div>
 
     <div class="card">
-      <table class="bat-table">
+      <table class="sc-table">
+        <tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr>
         ${batRow(s.striker, true)}
         ${batRow(s.nonStriker, false)}
-        <tr>
-          <td class="nm muted">⚾ ${esc(s.bowler || '—')}</td>
-          <td class="num" colspan="2">${bw ? `${oversStr(bw.balls)}-${bw.maidens}-${bw.runs}-${bw.wkts} · Econ ${econ(bw.runs, bw.balls)}` : ''}</td>
+      </table>
+      ${part}
+      <table class="sc-table" style="margin-top:8px">
+        <tr><th>Bowler</th><th>O</th><th>M</th><th>R</th><th>W</th><th>Econ</th></tr>
+        <tr><td class="nm">⚾ ${esc(s.bowler || '—')}</td>
+          ${bw ? `<td>${oversStr(bw.balls)}</td><td>${bw.maidens}</td><td>${bw.runs}</td><td><b>${bw.wkts}</b></td><td>${econ(bw.runs, bw.balls)}</td>` : '<td colspan="5"></td>'}
         </tr>
       </table>
     </div>
@@ -781,6 +1056,13 @@ function renderCardScreen() {
   const innHtml = m.innings.map((inn, i) => {
     const s = replay(m, i);
     const dnb = m.teams[inn.batIdx].players.filter(p => !s.batters[p]);
+    const parts = s.partnerships.slice();
+    if (s.curPart && (s.curPart.runs || s.curPart.balls)) parts.push({ ...s.curPart, wkt: null });
+    const ord = ['1st', '2nd', '3rd'];
+    const partHtml = parts.length ? `<div class="fow"><b>Partnerships:</b> ${parts.map((p, pi) =>
+      `${ord[pi] || (pi + 1) + 'th'} wkt — ${esc(p.names[0])} & ${esc(p.names[1])}: ${p.runs} (${p.balls})${p.wkt === null ? '*' : ''}`
+    ).join(' · ')}</div>` : '';
+    const manh = manhattanSVG(innSeries(m, i), i === 0 ? 'var(--amber)' : 'var(--green)');
     return `
       <div class="card">
         <h3>${esc(m.teams[inn.batIdx].name)} — ${i === 0 ? '1st' : '2nd'} innings</h3>
@@ -797,6 +1079,7 @@ function renderCardScreen() {
         <div class="sc-total"><span>Total</span><span>${s.runs}/${s.wkts} (${oversStr(s.balls)} ov)</span></div>
         ${dnb.length ? `<div class="fow">Did not bat: ${dnb.map(esc).join(', ')}</div>` : ''}
         ${s.fow.length ? `<div class="fow"><b>Fall of wickets:</b> ${s.fow.map(f => `${f.score}/${f.wkt} (${esc(f.name)}, ${f.over})`).join(' · ')}</div>` : ''}
+        ${partHtml}
         <div class="tscroll mt"><table class="sc-table">
           <tr><th>Bowler</th><th>O</th><th>M</th><th>R</th><th>W</th><th>Econ</th></tr>
           ${s.bowlOrder.map(n => {
@@ -804,13 +1087,16 @@ function renderCardScreen() {
             return `<tr><td class="nm">${esc(n)}</td><td>${oversStr(b.balls)}</td><td>${b.maidens}</td><td>${b.runs}</td><td><b>${b.wkts}</b></td><td>${econ(b.runs, b.balls)}</td></tr>`;
           }).join('')}
         </table></div>
+        ${manh ? `<h3 class="mt">Runs per over</h3>${manh}` : ''}
       </div>`;
   }).join('');
+  const worm = wormSVG(m);
   return `
     <button class="backlink" onclick="go('${viewMatchId ? 'history' : 'score'}')">← Back</button>
     <h1 style="font-size:22px;font-weight:900;margin-bottom:4px">${esc(m.teams[0].name)} vs ${esc(m.teams[1].name)}</h1>
     <p class="muted" style="font-size:12px;margin-bottom:12px">${m.overs} overs a side · ${new Date(m.startedAt).toLocaleDateString()}</p>
     ${m.result ? `<div class="result-banner">🏆 ${esc(m.result)}${m.motm ? ` · 🏅 ${esc(m.motm)}` : ''}</div>` : ''}
+    ${worm ? `<div class="card"><h3>📈 Worm — run chase</h3>${worm}</div>` : ''}
     ${innHtml}
     <button class="btn ghost small" onclick="copyCard(${viewMatchId ? `'${m.id}'` : 'null'})">📋 Copy scorecard as text</button>
   `;
@@ -843,8 +1129,18 @@ function renderHistory() {
 // --- stats ---
 function renderStats() {
   const players = careerStats();
+  const backupCard = `
+    <div class="card">
+      <h3>💾 Backup & restore</h3>
+      <p class="muted" style="font-size:12.5px;margin-bottom:10px">Download all matches & teams as a file, move it to a new phone, and restore there.</p>
+      <div class="row">
+        <button class="btn ghost small" onclick="exportBackup()">⬇ Export backup</button>
+        <button class="btn ghost small" onclick="document.getElementById('imp-file').click()">⬆ Import backup</button>
+      </div>
+      <input type="file" id="imp-file" accept=".json,application/json" style="display:none" onchange="importBackup(this)">
+    </div>`;
   if (!players.length) {
-    return `<div class="empty"><div class="big">📊</div>No stats yet — finish a match and<br>career numbers will build up here.</div>`;
+    return `<div class="empty"><div class="big">📊</div>No stats yet — finish a match and<br>career numbers will build up here.</div>${backupCard}`;
   }
   const bats = players.filter(p => p.inns).sort((a, b) => b.runs - a.runs);
   const bowls = players.filter(p => p.bBalls).sort((a, b) => b.wkts - a.wkts || a.bRuns - b.bRuns);
@@ -883,6 +1179,7 @@ function renderStats() {
           <td>${econ(p.bRuns, p.bBalls)}</td></tr>`).join('')}
       </table></div>
     </div>
+    ${backupCard}
   `;
 }
 
@@ -897,5 +1194,6 @@ $('#modal-backdrop').addEventListener('click', () => {
   if (view === 'score') renderApp();
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+applyTheme();
 view = (live && live.innings.length) ? 'score' : 'home';
 renderApp();

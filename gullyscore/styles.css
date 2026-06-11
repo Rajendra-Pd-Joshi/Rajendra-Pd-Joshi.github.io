@@ -15,6 +15,26 @@
   --radius:16px;
   --pad-h:58px;
 }
+body.light{
+  --bg:#eef3ef;
+  --bg2:#ffffff;
+  --card:#ffffff;
+  --card2:#f1f6f2;
+  --line:#d8e2da;
+  --text:#16241b;
+  --muted:#5d7264;
+  --green:#15803d;
+  --green-dim:#dcfce7;
+  --amber:#b45309;
+  --red:#dc2626;
+  --red-dim:#fee2e2;
+  --blue:#2563eb;
+}
+body.light #tabbar{background:rgba(255,255,255,.92)}
+body.light #toast{background:#ffffff;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+body.light .ball-chip.four{background:#fef3c7}
+body.light .ball-chip.six{background:#dcfce7}
+body.light .extras-row button.on{background:#dbeafe}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 html,body{height:100%}
 body{
@@ -171,6 +191,13 @@ label.fl{display:block;font-size:12px;font-weight:700;color:var(--muted);margin:
   background:var(--card2);border:1px solid var(--line);
   font-size:13.5px;font-weight:800;color:var(--muted);
 }
+
+.pship{
+  margin-top:8px;font-size:13px;font-weight:600;color:var(--muted);
+  background:var(--bg2);border:1px dashed var(--line);
+  border-radius:10px;padding:7px 11px;
+}
+.pship b{color:var(--green)}
 
 /* ---------- scorecard ---------- */
 .tscroll{overflow-x:auto}
